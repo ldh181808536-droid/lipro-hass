@@ -33,6 +33,14 @@ DEBOUNCE_PROTECTION_WINDOW: Final = 1.5
 # allowing the cloud response to arrive
 _POST_COMMAND_PROTECTION_BUFFER: Final = 0.5
 
+# 命令受理后的稳定窗口：云端/MQTT 回报常常仍带命令前的旧值，
+# 这段窗口内一律不覆盖已受理状态，避免卡片"变一下→闪回→再变一下"。
+OPTIMISTIC_SETTLE_SECONDS: Final = 8.0
+# 稳定窗口结束后，同一属性仍需连续遇到这么多次相反读数才放行。
+OPTIMISTIC_SETTLE_MISMATCHES: Final = 2
+# 已受理状态的兜底有效期，避免设备长期不回报时把状态永久钉住。
+OPTIMISTIC_SETTLE_TTL: Final = 60.0
+
 
 type _EntityCoordinatorBridge = DataUpdateCoordinator[object]
 
@@ -65,6 +73,11 @@ class LiproEntity(CoordinatorEntity[_EntityCoordinatorBridge]):
         # Track when debounced properties were last set (for protection window)
         self._debounce_protected_until: float = 0
         self._debounce_protected_keys: set[str] = set()
+        # 已受理但设备尚未回报的目标值 + 兜底期限 + 连续相反计数
+        self._optimistic_expected: dict[str, str] = {}
+        self._optimistic_expiry: float = 0
+        self._optimistic_hold_until: float = 0
+        self._optimistic_mismatches: dict[str, int] = {}
 
         # Set unique ID
         if self._entity_suffix:
@@ -138,6 +151,46 @@ class LiproEntity(CoordinatorEntity[_EntityCoordinatorBridge]):
         """Check if entity is currently in debounce protection window."""
         return monotonic() < self._debounce_protected_until
 
+    def _arm_optimistic_settle(self, optimistic_state: Mapping[str, object]) -> None:
+        """Hold accepted values through the cloud's stale-read window."""
+        if not optimistic_state:
+            return
+        now = monotonic()
+        self._optimistic_expected = {
+            key: str(value) for key, value in optimistic_state.items()
+        }
+        self._optimistic_expiry = now + OPTIMISTIC_SETTLE_TTL
+        self._optimistic_hold_until = now + OPTIMISTIC_SETTLE_SECONDS
+        self._optimistic_mismatches = {}
+
+    def should_protect_property(self, key: str, incoming: object) -> bool:
+        """Decide per property whether an inbound update may overwrite state.
+
+        稳定窗口内：只要和已受理值不同就当作迟到快照丢弃。
+        窗口结束后：同一属性连续 OPTIMISTIC_SETTLE_MISMATCHES 次相反，
+        才认定设备确实没执行并放行；否则继续沿用已受理值。
+        """
+        expected = self._optimistic_expected.get(key)
+        if expected is None:
+            return key in self.get_protected_keys()
+        now = monotonic()
+        if now >= self._optimistic_expiry:
+            self._optimistic_expected.pop(key, None)
+            return key in self.get_protected_keys()
+        if str(incoming) == expected:
+            self._optimistic_expected.pop(key, None)
+            self._optimistic_mismatches.pop(key, None)
+            return False
+        if now < self._optimistic_hold_until:
+            return True
+        count = self._optimistic_mismatches.get(key, 0) + 1
+        self._optimistic_mismatches[key] = count
+        if count < OPTIMISTIC_SETTLE_MISMATCHES:
+            return True
+        self._optimistic_expected.pop(key, None)
+        self._optimistic_mismatches.pop(key, None)
+        return False
+
     def get_protected_keys(self) -> set[str]:
         """Get the set of property keys currently protected by debounce.
 
@@ -145,11 +198,12 @@ class LiproEntity(CoordinatorEntity[_EntityCoordinatorBridge]):
             Set of property keys that should not be overwritten by coordinator.
 
         """
+        protected = set(self._optimistic_expected)
         if self.is_debouncing:
-            return set(self._debounce_protected_keys)
+            return protected | set(self._debounce_protected_keys)
         if self._debounce_protected_keys:
             self._debounce_protected_keys.clear()
-        return set()
+        return protected
 
     def _get_debouncer(self) -> Debouncer:
         """Get or create debouncer for this entity."""
@@ -287,6 +341,7 @@ class LiproEntity(CoordinatorEntity[_EntityCoordinatorBridge]):
         # Apply optimistic state update immediately
         if optimistic_state:
             await self._async_apply_optimistic_state(optimistic_state)
+            self._arm_optimistic_settle(optimistic_state)
 
         success = await self._async_dispatch_runtime_command(
             command,
@@ -295,6 +350,9 @@ class LiproEntity(CoordinatorEntity[_EntityCoordinatorBridge]):
 
         # If command failed, request refresh to restore actual state
         if not success and optimistic_state:
+            self._optimistic_expected.clear()
+            self._optimistic_mismatches.clear()
+            self._optimistic_expiry = 0
             await self.runtime_coordinator.async_request_refresh()
 
         return success
@@ -333,6 +391,8 @@ class LiproEntity(CoordinatorEntity[_EntityCoordinatorBridge]):
             # these properties during slider drag
             self._debounce_protected_until = monotonic() + DEBOUNCE_PROTECTION_WINDOW
             self._debounce_protected_keys = set(optimistic_state.keys())
+            # 命令受理后继续沿用已受理值，挡住云端迟到旧值
+            self._arm_optimistic_settle(optimistic_state)
 
         # Debounce the actual API call
         debouncer = self._get_debouncer()
@@ -369,6 +429,9 @@ class LiproEntity(CoordinatorEntity[_EntityCoordinatorBridge]):
         if not success and optimistic_state:
             self._debounce_protected_keys.clear()
             self._debounce_protected_until = 0
+            self._optimistic_expected.clear()
+            self._optimistic_mismatches.clear()
+            self._optimistic_expiry = 0
             await self.runtime_coordinator.async_request_refresh()
 
     def _update_from_device(self) -> None:

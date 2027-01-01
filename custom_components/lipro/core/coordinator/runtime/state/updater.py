@@ -123,21 +123,35 @@ class StateUpdater:
         device_key = self._normalize_device_key(device.serial)
         entities = self._entities_by_device.get(device_key, [])
 
-        protected_keys: set[str] = set()
-        for entity in entities:
-            protected_keys.update(entity.get_protected_keys())
-
-        if not protected_keys:
+        if not entities:
             return properties
 
-        filtered = {k: v for k, v in properties.items() if k not in protected_keys}
+        filtered: PropertyDict = {}
+        dropped: set[str] = set()
+        for key, value in properties.items():
+            protect = False
+            for entity in entities:
+                checker = getattr(entity, "should_protect_property", None)
+                if checker is not None:
+                    # 逐键判定：设备仍报命令前旧值时不覆盖已受理状态；
+                    # 持续相反才放行，避免卡片闪回。
+                    if checker(key, value):
+                        protect = True
+                        break
+                elif key in entity.get_protected_keys():
+                    protect = True
+                    break
+            if protect:
+                dropped.add(key)
+            else:
+                filtered[key] = value
 
-        if len(filtered) < len(properties):
+        if dropped:
             _LOGGER.debug(
                 "Filtered %d protected properties for %s: %s",
-                len(properties) - len(filtered),
+                len(dropped),
                 device.name,
-                protected_keys & properties.keys(),
+                dropped,
             )
 
         return filtered
