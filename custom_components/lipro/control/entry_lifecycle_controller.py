@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import random
 from collections.abc import Callable, Coroutine
 from typing import Any, cast
 
@@ -69,6 +70,10 @@ class EntryLifecycleController:
 
     def _resolve_scan_interval(self, entry: EntryLike) -> int:
         """Resolve one entry scan interval through the shared option coercion path."""
+        options = getattr(entry, "options", None) or {}
+        if CONF_SCAN_INTERVAL not in options:
+            # Lipro 状态/控制走 MQTT 实时推送；HTTP 仅兜底，空闲时 45~75 分钟随机。
+            return random.randint(45 * 60, 75 * 60)
         return self._get_entry_int_option(
             entry,
             option_name=CONF_SCAN_INTERVAL,

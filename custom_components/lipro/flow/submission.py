@@ -214,10 +214,17 @@ def validate_user_submission(
             DEFAULT_REMEMBER_PASSWORD_HASH,
         )
     )
+    raw_password = str(password)
+    if raw_password.startswith("md5:"):
+        password_hash = raw_password[4:].strip().lower()
+        if len(password_hash) != 32:
+            return None, {CONF_PASSWORD: "invalid_password"}
+    else:
+        password_hash = hash_password(password)
     return (
         UserFlowSubmission(
             phone=phone,
-            password_hash=hash_password(password),
+            password_hash=password_hash,
             remember_password_hash=remember_password_hash,
         ),
         errors,

@@ -64,6 +64,7 @@ Coordinator: Callable[..., object] = _build_coordinator
 _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS: list[Platform] = [
+    Platform.BUTTON,
     Platform.LIGHT,
     Platform.COVER,
     Platform.SWITCH,
